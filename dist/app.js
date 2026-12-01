@@ -152,7 +152,31 @@
     return db().get(STORES.USER_PROGRESS, id);
   }
   async function saveProgress(record) {
-    return db().put(STORES.USER_PROGRESS, record);
+    const now = Date.now();
+    const next = { ...record, updatedAt: record.updatedAt || now };
+    if (next.completed && !next.completedAt) {
+      const prev = await db().get(STORES.USER_PROGRESS, record.id);
+      next.completedAt = prev && prev.completedAt || now;
+    }
+    return db().put(STORES.USER_PROGRESS, next);
+  }
+  async function listRecentProgress(limit = 10) {
+    const all = await db().getAll(STORES.USER_PROGRESS);
+    return all.filter((r) => (r.updatedAt || 0) > 0).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, limit);
+  }
+  function unitIdFromProgressId(id) {
+    const raw = String(id || "").replace(/^(unit|lesson|seg):/, "");
+    return raw.split("_")[0] || "";
+  }
+  async function getUnitLastActiveAt(unitId) {
+    const all = await db().getAll(STORES.USER_PROGRESS);
+    let latest = 0;
+    for (const r of all) {
+      if (r.unitId !== unitId && unitIdFromProgressId(r.id) !== unitId) continue;
+      const t = r.updatedAt || 0;
+      if (t > latest) latest = t;
+    }
+    return latest;
   }
   async function getUnitProgress(unitId) {
     return db().get(STORES.USER_PROGRESS, pId.unit(unitId));
@@ -817,12 +841,7 @@
     return map;
   }
   function isUnitUnlocked(tb, progressMap, unitId) {
-    const units = listUnits(tb);
-    const idx = units.findIndex((u) => u.id === unitId);
-    if (idx <= 0) return true;
-    const prev = units[idx - 1];
-    const prevProg = progressMap["unit:" + prev.id];
-    return !!(prevProg && prevProg.completed);
+    return true;
   }
   function isLessonUnlocked(tb, progressMap, unitId, lessonId) {
     const lessons = listLessons(tb, unitId);
@@ -14253,9 +14272,10 @@
     return canAccess(textbook, map, route);
   }
   async function dashboardSummary() {
+    var _a, _b, _c, _d, _e;
     const map = await getProgressMap();
-    const units = textbook.units.map((u) => {
-      var _a, _b;
+    const units = [];
+    for (const u of textbook.units) {
       const lessons = listLessons(textbook, u.id).map((l) => {
         var _a2, _b2;
         const segs = listSegments(textbook, l.id);
@@ -14271,14 +14291,24 @@
           completed: !!((_b2 = map["lesson:" + l.id]) == null ? void 0 : _b2.completed)
         };
       });
-      return {
+      const gatesDone = [
+        !!((_a = map["bigconcept:" + u.id]) == null ? void 0 : _a.completed),
+        lessons.length > 0 && lessons.every((l) => l.completed),
+        !!((_b = map["compos:" + u.id]) == null ? void 0 : _b.learned),
+        !!((_c = map["exam:" + u.id]) == null ? void 0 : _c.firstGraded),
+        !!((_d = map["garden:" + u.id]) == null ? void 0 : _d.learned)
+      ].filter(Boolean).length;
+      units.push({
         unitId: u.id,
         title: u.title,
-        unlocked: !!((_a = map["unit:" + u.id]) == null ? void 0 : _a.unlocked),
-        completed: !!((_b = map["unit:" + u.id]) == null ? void 0 : _b.completed),
-        lessons
-      };
-    });
+        unlocked: true,
+        // 单元独立解锁
+        completed: !!((_e = map["unit:" + u.id]) == null ? void 0 : _e.completed),
+        lessons,
+        gatesDone,
+        lastActiveAt: await getUnitLastActiveAt(u.id)
+      });
+    }
     const weakPoints = await listWeakPoints({ status: "active" });
     const audio = await listAudioRecords();
     const hintList = await listAllHintUsages();
@@ -32772,24 +32802,131 @@
     if (l && l.unlocked) return "yellow";
     return "gray";
   }
-  function renderHome({ progressMap, continueLink = null, todayPlan = [] }) {
+  var MAP_GATES = [
+    { key: "bigconcept", label: "\u5927\u6982\u5FF5", short: "\u6982\u5FF5" },
+    { key: "lessons", label: "\u8BFE\u6587", short: "\u8BFE\u6587" },
+    { key: "reading", label: "\u7CBE\u8BFB", short: "\u7CBE\u8BFB" },
+    { key: "composition", label: "\u4E60\u4F5C", short: "\u4E60\u4F5C" },
+    { key: "exam", label: "\u8003\u70B9", short: "\u8003\u70B9" },
+    { key: "review", label: "\u590D\u76D8", short: "\u590D\u76D8" },
+    { key: "garden", label: "\u56ED\u5730", short: "\u56ED\u5730" }
+  ];
+  function mapCell(g) {
+    if (!g || !g.total) return '<span class="map-cell none" title="\u672C\u5355\u5143\u65E0\u6B64\u5173\u5361">\u2014</span>';
+    if (g.mastered >= g.total) return `<span class="map-cell done" title="${esc(g.label)}\uFF1A\u5DF2\u638C\u63E1">\u2705</span>`;
+    if (g.mastered > 0) {
+      return `<span class="map-cell part" title="${esc(g.label)}\uFF1A\u638C\u63E1 ${Math.round(g.rate * 100)}%">\u{1F4CA}</span>`;
+    }
+    return `<span class="map-cell todo" title="${esc(g.label)}\uFF1A\u672A\u5F00\u59CB">\u2B1C</span>`;
+  }
+  function relTime(ts) {
+    if (!ts) return "\u8FD8\u6CA1\u5F00\u59CB";
+    const diff = Date.now() - ts;
+    const day = 864e5;
+    if (diff < 6e4) return "\u521A\u521A";
+    if (diff < 36e5) return `${Math.floor(diff / 6e4)} \u5206\u949F\u524D`;
+    if (diff < day) return `${Math.floor(diff / 36e5)} \u5C0F\u65F6\u524D`;
+    const days = Math.floor(diff / day);
+    if (days === 1) return "\u6628\u5929";
+    if (days < 30) return `${days} \u5929\u524D`;
+    return `${Math.floor(days / 30)} \u4E2A\u6708\u524D`;
+  }
+  function renderMap({ matrix = [] }) {
+    const unitMeta = new Map(textbook.units.map((u) => [u.id, u]));
+    let doneCells = 0, totalCells = 0;
+    const rows = matrix.map((row) => {
+      const u = unitMeta.get(row.unitId) || { title: row.unitId };
+      const cells = MAP_GATES.map((g) => {
+        const gate = row.gates[g.key];
+        if (!gate || !gate.total) return `<span class="map-cell none" title="${esc(g.label)}\uFF1A\u672C\u5355\u5143\u65E0\u6B64\u5173\u5361">\u2014</span>`;
+        totalCells += 1;
+        if (gate.mastered >= gate.total) doneCells += 1;
+        return mapCell({ ...gate, label: g.label });
+      }).join("");
+      let uDone = 0, uTotal = 0;
+      for (const g of MAP_GATES) {
+        const gate = row.gates[g.key];
+        if (!gate || !gate.total) continue;
+        uTotal += 1;
+        if (gate.mastered >= gate.total) uDone += 1;
+      }
+      const rate = uTotal ? uDone / uTotal : 0;
+      const stateText = uDone === 0 ? "\u672A\u5F00\u59CB" : uDone >= uTotal ? "\u5DF2\u5B8C\u6210" : rate >= 0.5 ? "\u5FEB\u5B66\u5B8C\u4E86" : "\u5B66\u4E86\u4E00\u534A";
+      const stateCls = uDone >= uTotal && uTotal > 0 ? "green" : uDone === 0 ? "gray" : "yellow";
+      return `<div class="map-row">
+      <div class="map-unit">
+        <button class="map-unit-btn" data-action="go-unit" data-unit="${row.unitId}">${esc(u.title)}</button>
+        <div class="muted" style="font-size:12px">${uDone}/${uTotal} \u5173 \xB7 \u4E0A\u6B21\uFF1A${esc(relTime(row.lastActiveAt))}</div>
+        <span class="tag">${esc(stateText)}</span> ${statusBadge(stateCls)}
+      </div>
+      <div class="map-cells">${cells}</div>
+      <div class="map-rate">${uTotal ? Math.round(rate * 100) : 0}%</div>
+    </div>`;
+    }).join("");
+    const overall = totalCells ? Math.round(doneCells / totalCells * 100) : 0;
+    return `
+    <div class="page-title">\u{1F5FA}\uFE0F \u5B66\u4E60\u5730\u56FE</div>
+    <div class="page-sub">8 \u4E2A\u5355\u5143 \xB7 \u6BCF\u4E00\u5173\u505A\u5230\u54EA\uFF0C\u4E00\u773C\u770B\u5168 \uFF5C \u5355\u5143\u53EF\u4EFB\u610F\u6311\u9009\uFF0C\u5355\u5143\u5185\u4ECD\u6309\u987A\u5E8F\u63A8\u8FDB</div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div><b>\u5168\u518C\u8FDB\u5EA6</b>\uFF1A\u5DF2\u638C\u63E1 <b>${doneCells}</b> / ${totalCells} \u5173\uFF08${overall}%\uFF09</div>
+        ${progressBar(totalCells ? doneCells / totalCells : 0)}
+      </div>
+      <div class="muted" style="margin-top:8px;font-size:12.5px">
+        \u56FE\u4F8B\uFF1A\u2705 \u5DF2\u638C\u63E1\u3000\u{1F4CA} \u5B66\u4E86\u4E00\u90E8\u5206\u3000\u2B1C \u8FD8\u6CA1\u5F00\u59CB\u3000\u2014 \u672C\u5355\u5143\u65E0\u6B64\u5173\u5361
+      </div>
+    </div>
+
+    <div class="section">\u5404\u5355\u5143\u4E03\u5173\u8FDB\u5EA6</div>
+    <div class="card map-wrap">
+      <div class="map-head">
+        <div class="map-unit">\u5355\u5143</div>
+        <div class="map-cells">${MAP_GATES.map((g) => `<span class="map-head-cell">${esc(g.short)}</span>`).join("")}</div>
+        <div class="map-rate">\u5B8C\u6210</div>
+      </div>
+      ${rows}
+    </div>
+
+    <div class="row" style="margin-top:14px">
+      <button class="btn" data-action="go-home">\u2190 \u8FD4\u56DE\u9996\u9875</button>
+    </div>
+  `;
+  }
+  function renderHome({ progressMap, continueLink = null, todayPlan = [], recentActivity = [] }) {
     const units = textbook.units;
     const tiles = units.map((u) => {
+      var _a, _b, _c;
       const st = unitStatus(progressMap, u.id);
       const lessons = listLessons(textbook, u.id);
       const done = lessons.filter((l) => {
-        var _a;
-        return (_a = progressMap["lesson:" + l.id]) == null ? void 0 : _a.completed;
+        var _a2;
+        return (_a2 = progressMap["lesson:" + l.id]) == null ? void 0 : _a2.completed;
       }).length;
       const unlocked = isUnitUnlocked(textbook, progressMap, u.id);
       const locked = !unlocked && st !== "green";
+      const bcDone = !!((_a = progressMap["bigconcept:" + u.id]) == null ? void 0 : _a.completed);
+      const compDone = !!((_b = progressMap["compos:" + u.id]) == null ? void 0 : _b.learned);
+      const gardenDone = !!((_c = progressMap["garden:" + u.id]) == null ? void 0 : _c.learned);
+      const examRec = progressMap["exam:" + u.id];
+      const examDone = !!(examRec && examRec.firstGraded);
+      const chips = [bcDone && "\u{1F9ED}\u6982\u5FF5\u2713", compDone && "\u270D\uFE0F\u4E60\u4F5C\u2713", examDone && "\u{1F4DD}\u8003\u70B9\u2713", gardenDone && "\u{1F3DE}\u56ED\u5730\u2713"].filter(Boolean).join(" ");
       return `
       <div class="tile ${locked ? "locked" : ""}" ${locked ? "" : `data-action="go-unit" data-unit="${u.id}"`}>
         <div class="t-title">${esc(u.title)}</div>
-        <div class="t-sub">${st === "gray" ? "\u{1F512} \u672A\u89E3\u9501" : `\u5DF2\u5B66 ${done}/${lessons.length} \u8BFE`} ${statusBadge(st)}</div>
+        <div class="t-sub">${st === "gray" ? "\u8FD8\u6CA1\u5F00\u59CB" : `\u5DF2\u5B66 ${done}/${lessons.length} \u8BFE`} ${statusBadge(st)}</div>
+        ${chips ? `<div class="t-chips">${chips}</div>` : ""}
         ${progressBar(lessons.length ? done / lessons.length : 0)}
       </div>`;
     }).join("");
+    const recentHtml = recentActivity.length ? `<div class="card"><h3>\u{1F558} \u6700\u8FD1\u5B66\u4E60</h3><div class="recent-list">${recentActivity.map((a) => `<div class="recent-item"><span class="tag">${esc(relTime(a.at))}</span> ${esc(a.text)}</div>`).join("")}</div></div>` : "";
+    const mapEntryHtml = `<div class="card continue-card">
+    <h3>\u{1F5FA}\uFE0F \u5B66\u4E60\u5730\u56FE</h3>
+    <div class="muted">8 \u4E2A\u5355\u5143\u4EFB\u610F\u6311\u9009\uFF0C\u6BCF\u4E00\u5173\u505A\u5230\u54EA\u4E00\u773C\u770B\u5168\u2014\u2014\u5355\u5143\u53EF\u81EA\u7531\u8FDB\u51FA\uFF0C\u5355\u5143\u5185\u4ECD\u6309\u987A\u5E8F\u63A8\u8FDB\u3002</div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn primary" data-action="go-map">\u6253\u5F00\u5B66\u4E60\u5730\u56FE \u2192</button>
+    </div>
+  </div>`;
     const continueHtml = continueLink ? `<div class="card continue-card"><h3>\u27A1\uFE0F \u7EE7\u7EED\u5B66\u4E60</h3>
         <div class="muted">${esc(continueLink.label)}</div>
         <div class="row" style="margin-top:8px">
@@ -32824,6 +32961,8 @@
     <div class="page-sub">${esc(textbook.edition)} \uFF5C \u5206\u5C42\u8D39\u66FC \xB7 \u672C\u5730\u6301\u4E45\u5316 \xB7 \u65AD\u7F51\u53EF\u7528</div>
     ${continueHtml}
     ${planHtml}
+    ${mapEntryHtml}
+    ${recentHtml}
     <div class="section">\u5168\u4E66\u5355\u5143</div>
     <div class="grid">${tiles}</div>
     ${dataHtml}
@@ -34607,8 +34746,11 @@
       const lessonsHtml = u.lessons.map(
         (l) => `<div class="qa">${esc(l.title)} ${statusBadge(l.completed ? "green" : l.unlocked ? "yellow" : "gray")} <span class="tag">\u6BB5\u843D ${l.completedSegments}/${l.totalSegments}</span></div>`
       ).join("");
+      const st = u.completed ? "green" : (u.gatesDone || 0) > 0 ? "yellow" : "gray";
+      const stText = u.completed ? "\u5DF2\u5B8C\u6210" : (u.gatesDone || 0) > 0 ? `\u5DF2\u638C\u63E1 ${u.gatesDone}/5 \u5173` : "\u8FD8\u6CA1\u5F00\u59CB";
       return `<div class="card">
-      <h3>${esc(u.title)} ${statusBadge(u.completed ? "green" : u.unlocked ? "yellow" : "gray")}</h3>
+      <h3>${esc(u.title)} ${statusBadge(st)}</h3>
+      <div class="muted">${esc(stText)} \uFF5C \u4E0A\u6B21\u5B66\u4E60\uFF1A${esc(relTime(u.lastActiveAt))}</div>
       <div class="muted">\u{1F3AF} \u5927\u6982\u5FF5\uFF1A${esc(u.bigIdea || "")}</div>
       ${progressBar(total ? done / total : 0)}
       ${lessonsHtml}
@@ -35453,6 +35595,47 @@ ${optionsText}
     }
     return gates;
   }
+  async function computeAllGates() {
+    const out = [];
+    for (const u of textbook.units) {
+      const gates = await computeGates(u.id);
+      out.push({ unitId: u.id, gates, lastActiveAt: await getUnitLastActiveAt(u.id) });
+    }
+    return out;
+  }
+  async function computeRecentActivity(limit = 10) {
+    const burst = [];
+    const preg = await listRecentProgress(limit);
+    for (const r of preg) {
+      const unitId = unitIdFromProgressId ? unitIdFromProgressId(r.id) : r.unitId || "";
+      const u = getUnit(textbook, unitId);
+      const unitTitle = u ? u.title : unitId;
+      let text = "\u5B66\u4E60\u4E86\u5185\u5BB9";
+      if (r.id.startsWith("unit:")) text = r.completed ? "\u5B8C\u6210\u6574\u4E2A\u5355\u5143" : "\u8FDB\u5165\u5355\u5143\u5B66\u4E60";
+      else if (r.id.startsWith("lesson:")) text = r.completed ? "\u5B66\u5B8C\u4E00\u7BC7\u8BFE\u6587" : "\u5B66\u4E60\u8BFE\u6587";
+      else if (r.id.startsWith("seg:")) {
+        text = r.completed ? "\u5B8C\u6210\u4E00\u6BB5\u8D39\u66FC\uFF08L1\u2192L3\uFF09" : "\u5B66\u4E60\u8BFE\u6587\u6BB5\u843D";
+      } else if (r.id.startsWith("bigconcept:")) text = "\u8D70\u8FC7\u4E00\u4E2A\u5927\u6982\u5FF5\u5F15\u5BFC";
+      else if (r.id.startsWith("compos:")) text = r.learned ? "\u5B66\u5B8C\u4E60\u4F5C\u65B9\u6CD5" : "\u7EC3\u4E60\u4E60\u4F5C";
+      else if (r.id.startsWith("garden:")) text = r.learned ? "\u5B66\u5B8C\u8BED\u6587\u56ED\u5730" : "\u901B\u8BED\u6587\u56ED\u5730";
+      else if (r.id.startsWith("exam:")) text = "\u53C2\u52A0\u5355\u5143\u8003\u70B9\u7EC3\u4E60";
+      burst.push({ at: r.updatedAt || 0, unitId, text: `${unitTitle} \xB7 ${text}` });
+    }
+    const recs = await listQuestionRecords();
+    for (const q of recs) {
+      for (const a of q.attempts || []) {
+        if (!a.at) continue;
+        const unitId = String(q.lessonId || "").split("_")[0];
+        const u = getUnit(textbook, unitId);
+        burst.push({
+          at: a.at,
+          unitId,
+          text: `${u ? u.title : unitId} \xB7 \u7B54\u9898${a.correct === true ? "\uFF08\u7B54\u5BF9\uFF09" : a.correct === false ? "\uFF08\u7B54\u9519\uFF09" : ""}`
+        });
+      }
+    }
+    return burst.sort((x, y) => y.at - x.at).slice(0, limit);
+  }
   async function loadMetaRecords(unitId) {
     const rq = getReadingQuiz(unitId);
     const lessons = listLessons(textbook, unitId);
@@ -35507,7 +35690,7 @@ ${optionsText}
     weak.slice(0, 3).forEach((w) => todayPlan.push({ text: `\u91CD\u7EC3\u8584\u5F31\u70B9\uFF1A${(w.knowledgePoint || w.questionText).slice(0, 16)}`, action: "train-weak", wp: w.id }));
     const queue = await getSpacedQueue();
     dueItems(queue.items, Date.now()).slice(0, 3).forEach((it) => todayPlan.push({ kind: "spaced", id: it.id, stage: Number(it.stage) || 0, text: (it.title || "").slice(0, 24) }));
-    return { continueLink, todayPlan };
+    return { continueLink, todayPlan, recentActivity: await computeRecentActivity(8) };
   }
   var appEl;
   var navEl;
@@ -35540,6 +35723,7 @@ ${optionsText}
     if (parts[0] === "ureview") return { name: "ureview", unitId: parts[1] };
     if (parts[0] === "illusion") return { name: "illusion", unitId: parts[1] };
     if (parts[0] === "activate") return { name: "activate" };
+    if (parts[0] === "map") return { name: "map" };
     return { name: "home" };
   }
   var renderSeq = 0;
@@ -35560,7 +35744,14 @@ ${optionsText}
     let html = "";
     if (route.name === "home") {
       const home = computeHome(progressMap);
-      html = renderHome({ progressMap, continueLink: home.continueLink, todayPlan: home.todayPlan });
+      html = renderHome({
+        progressMap,
+        continueLink: home.continueLink,
+        todayPlan: home.todayPlan,
+        recentActivity: home.recentActivity
+      });
+    } else if (route.name === "map") {
+      html = renderMap({ matrix: await computeAllGates() });
     } else if (route.name === "unit") {
       const acc = await checkAccess({ type: "unit", unitId: route.unitId });
       if (!acc.ok) {
@@ -35839,6 +36030,7 @@ ${optionsText}
   function renderNav(route) {
     const links = [
       { name: "home", label: "\u{1F4D6} \u5168\u4E66", hash: "#/" },
+      { name: "map", label: "\u{1F5FA}\uFE0F \u5B66\u4E60\u5730\u56FE", hash: "#/map" },
       { name: "parent", label: "\u{1F468}\u200D\u{1F469}\u200D\u{1F467} \u5BB6\u957F\u770B\u677F", hash: "#/parent" },
       { name: "report", label: "\u{1F4CA} \u5B66\u4E60\u62A5\u544A", hash: "#/report" }
     ];
@@ -35864,6 +36056,9 @@ ${optionsText}
     switch (a.action) {
       case "go-home":
         location.hash = "#/";
+        break;
+      case "go-map":
+        location.hash = "#/map";
         break;
       case "go-unit":
         location.hash = "#/unit/" + a.unit;
